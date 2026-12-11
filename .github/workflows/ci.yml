@@ -35,21 +35,11 @@ jobs:
       - name: Compile application and test sources
         run: |
           mkdir -p target
-          if ! mvn -B -Dmaven.compiler.proc=none test-compile 2>&1 | tee target/compile.log; then
-            grep -E "\[ERROR\]" target/compile.log | head -n 25 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
-          fi
+          mvn -B -Dmaven.compiler.proc=none test-compile
 
       - name: 1. Run TestNG Smoke Group (Strict Gate)
         run: |
-          if ! mvn -B -Dmaven.compiler.proc=none test -Ptestng -Dgroups=smoke 2>&1 | tee target/testng-smoke.log; then
-            grep -E "\[ERROR\]" target/testng-smoke.log | head -n 25 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
-          fi
+          mvn -B -Dmaven.compiler.proc=none test -Ptestng -Dgroups=smoke
           mkdir -p target/ci-reports/1-testng-smoke
           cp -r target/surefire-reports target/ci-reports/1-testng-smoke/
           cp -r target/extent-reports target/ci-reports/1-testng-smoke/ || true
@@ -67,35 +57,34 @@ jobs:
           cp -r target/surefire-reports target/ci-reports/3-testng-full/
           cp -r target/extent-reports target/ci-reports/3-testng-full/ || true
 
-      - name: 4. Start Embedded Tomcat AppServer in background
-        run: |
-          nohup mvn -B compile exec:java > target/appserver.log 2>&1 &
-          echo "APP_PID=$!" >> "$GITHUB_ENV"
-          for i in {1..30}; do
-            if curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/login | grep -q "200"; then
-              echo "AppServer is up at http://localhost:8080/login"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "::error::AppServer failed to start within 30s"
-          cat target/appserver.log
-          exit 1
-
-      - name: 5. Run Selenium POM UI Tests (Chrome --headless=new)
+      - name: 4. Start AppServer & Run Selenium POM UI Tests (Chrome --headless=new)
         env:
           CI: "true"
         run: |
+          mvn -B dependency:build-classpath -Dmdep.outputFile=target/runtime-cp.txt -DincludeScope=runtime
+          java -cp "target/classes:$(cat target/runtime-cp.txt)" com.demo.AppServer > target/appserver.log 2>&1 &
+          APP_PID=$!
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+
+          READY=0
+          for i in {1..30}; do
+            if curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/login | grep -q "200"; then
+              echo "AppServer is up at http://localhost:8080/login"
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::AppServer failed to start within 30s"
+            cat target/appserver.log
+            exit 1
+          fi
+
           mvn -B -Dmaven.compiler.proc=none test -Pselenium -Dheadless=true -DbaseUrl=http://localhost:8080 -Dmaven.test.failure.ignore=true
           mkdir -p target/ci-reports/4-selenium
           cp -r target/surefire-reports target/ci-reports/4-selenium/
-
-      - name: Stop background AppServer
-        if: always()
-        run: |
-          if [ -n "${APP_PID:-}" ]; then
-            kill "${APP_PID}" || true
-          fi
 
       - name: Upload Test Reports & Screenshots Artifacts
         if: always()
@@ -107,5 +96,5 @@ jobs:
             target/surefire-reports/
             target/extent-reports/
             target/screenshots/
-            target/*.log
+            target/appserver.log
           retention-days: 14
