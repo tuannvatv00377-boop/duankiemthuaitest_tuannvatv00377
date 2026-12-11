@@ -17,41 +17,59 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
           cache: 'maven'
 
-      - name: Set up Google Chrome for Headless Selenium
-        uses: browser-actions/setup-chrome@v1
+      - name: Verify Google Chrome installation
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+            sudo apt-get update && sudo apt-get install -y google-chrome-stable
+          fi
+          google-chrome --version
 
       - name: Compile application and test sources
-        run: mvn test-compile
+        run: |
+          mkdir -p target
+          if ! mvn -B -Dmaven.compiler.proc=none test-compile 2>&1 | tee target/compile.log; then
+            grep -E "\[ERROR\]" target/compile.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: 1. Run TestNG Smoke Group (Strict Gate)
         run: |
-          mvn test -Ptestng -Dgroups=smoke
+          if ! mvn -B -Dmaven.compiler.proc=none test -Ptestng -Dgroups=smoke 2>&1 | tee target/testng-smoke.log; then
+            grep -E "\[ERROR\]" target/testng-smoke.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
           mkdir -p target/ci-reports/1-testng-smoke
           cp -r target/surefire-reports target/ci-reports/1-testng-smoke/
           cp -r target/extent-reports target/ci-reports/1-testng-smoke/ || true
 
       - name: 2. Run JUnit 5 Service Unit Tests
         run: |
-          mvn test -Pjunit -Dmaven.test.failure.ignore=true
+          mvn -B -Dmaven.compiler.proc=none test -Pjunit -Dmaven.test.failure.ignore=true
           mkdir -p target/ci-reports/2-junit5
           cp -r target/surefire-reports target/ci-reports/2-junit5/
 
       - name: 3. Run Full TestNG Servlet Suite (Smoke + Regression)
         run: |
-          mvn test -Ptestng -Dmaven.test.failure.ignore=true
+          mvn -B -Dmaven.compiler.proc=none test -Ptestng -Dmaven.test.failure.ignore=true
           mkdir -p target/ci-reports/3-testng-full
           cp -r target/surefire-reports target/ci-reports/3-testng-full/
           cp -r target/extent-reports target/ci-reports/3-testng-full/ || true
 
       - name: 4. Start Embedded Tomcat AppServer in background
         run: |
-          nohup mvn exec:java > target/appserver.log 2>&1 &
+          nohup mvn -B compile exec:java > target/appserver.log 2>&1 &
           echo "APP_PID=$!" >> "$GITHUB_ENV"
           for i in {1..30}; do
             if curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/login | grep -q "200"; then
@@ -60,7 +78,7 @@ jobs:
             fi
             sleep 1
           done
-          echo "AppServer failed to start within 30s"
+          echo "::error::AppServer failed to start within 30s"
           cat target/appserver.log
           exit 1
 
@@ -68,7 +86,7 @@ jobs:
         env:
           CI: "true"
         run: |
-          mvn test -Pselenium -Dheadless=true -DbaseUrl=http://localhost:8080 -Dmaven.test.failure.ignore=true
+          mvn -B -Dmaven.compiler.proc=none test -Pselenium -Dheadless=true -DbaseUrl=http://localhost:8080 -Dmaven.test.failure.ignore=true
           mkdir -p target/ci-reports/4-selenium
           cp -r target/surefire-reports target/ci-reports/4-selenium/
 
@@ -89,5 +107,5 @@ jobs:
             target/surefire-reports/
             target/extent-reports/
             target/screenshots/
-            target/appserver.log
+            target/*.log
           retention-days: 14
